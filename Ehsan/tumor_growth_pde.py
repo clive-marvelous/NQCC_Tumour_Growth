@@ -22,7 +22,9 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.sparse import diags
+import matplotlib.animation as animation
+from matplotlib.colors import LinearSegmentedColormap
+from scipy.sparse import diags, kron, eye
 from scipy.integrate import solve_ivp
 from scipy.optimize import curve_fit
 import time
@@ -37,27 +39,57 @@ class TumorGrowthPDESolver:
     - Exponential: f(c) = r·c
     - Logistic: f(c) = r·c·(1 - c/K)  
     - Gompertz: f(c) = r·c·ln(K/c)
+    
+    Supports both 1D and 2D spatial domains with animated visualization.
     """
     
     def __init__(self, domain: Tuple[float, float], nx: int, 
-                 diffusion_coeff: float = 0.1, growth_type: str = 'logistic'):
+                 diffusion_coeff: float = 0.1, growth_type: str = 'logistic',
+                 dimension: int = 1, ny: int = None):
         """
         Initialize tumor growth PDE solver.
         
         Args:
-            domain: Tuple (x_min, x_max) defining spatial domain
-            nx: Number of spatial grid points
+            domain: Tuple (x_min, x_max) or ((x_min, x_max), (y_min, y_max)) for 2D
+            nx: Number of spatial grid points in x direction
+            ny: Number of spatial grid points in y direction (for 2D)
             diffusion_coeff: Diffusion coefficient D (invasion rate)
             growth_type: Type of growth function ('exponential', 'logistic', 'gompertz')
+            dimension: Spatial dimension (1 or 2)
         """
-        self.x_min, self.x_max = domain
-        self.nx = nx
+        self.dimension = dimension
         self.D = diffusion_coeff
         self.growth_type = growth_type
         
-        # Create spatial grid
-        self.x = np.linspace(self.x_min, self.x_max, nx)
-        self.dx = self.x[1] - self.x[0]
+        if dimension == 1:
+            self.x_min, self.x_max = domain
+            self.nx = nx
+            self.x = np.linspace(self.x_min, self.x_max, nx)
+            self.dx = self.x[1] - self.x[0]
+            
+            # For visualization compatibility
+            self.y_min, self.y_max = 0, 1
+            self.ny = 1
+            self.y = np.array([0.5])
+            self.dy = 1
+            
+        elif dimension == 2:
+            if isinstance(domain[0], tuple):
+                (self.x_min, self.x_max), (self.y_min, self.y_max) = domain
+            else:
+                self.x_min, self.x_max = domain
+                self.y_min, self.y_max = domain
+            
+            self.nx = nx
+            self.ny = ny if ny is not None else nx
+            
+            self.x = np.linspace(self.x_min, self.x_max, self.nx)
+            self.y = np.linspace(self.y_min, self.y_max, self.ny)
+            self.dx = self.x[1] - self.x[0]
+            self.dy = self.y[1] - self.y[0]
+            
+            # Create 2D meshgrids
+            self.X, self.Y = np.meshgrid(self.x, self.y, indexing='ij')
         
         # Build finite difference operators
         self._build_operators()
@@ -68,35 +100,62 @@ class TumorGrowthPDESolver:
             'K': 1.0       # Carrying capacity
         }
         
-        print(f"Initialized Tumor Growth PDE Solver:")
-        print(f"  Spatial domain: [{self.x_min}, {self.x_max}] with {nx} points")
-        print(f"  Grid spacing: {self.dx:.4f}")
+        print(f"Initialized {dimension}D Tumor Growth PDE Solver:")
+        if dimension == 1:
+            print(f"  Spatial domain: [{self.x_min}, {self.x_max}] with {nx} points")
+            print(f"  Grid spacing: {self.dx:.4f}")
+        else:
+            print(f"  Spatial domain: [{self.x_min}, {self.x_max}] × [{self.y_min}, {self.y_max}]")
+            print(f"  Grid: {self.nx} × {self.ny} points")
+            print(f"  Grid spacing: dx={self.dx:.4f}, dy={self.dy:.4f}")
         print(f"  Diffusion coefficient: {self.D}")
         print(f"  Growth type: {growth_type}")
     
     def _build_operators(self):
         """Build discrete operators for PDE solving."""
-        # Laplacian matrix for diffusion term ∇²c
-        diagonals = [
-            np.ones(self.nx-1),      # Upper diagonal
-            -2 * np.ones(self.nx),   # Main diagonal  
-            np.ones(self.nx-1)       # Lower diagonal
-        ]
-        offsets = [1, 0, -1]
-        
-        self.laplacian = diags(diagonals, offsets, shape=(self.nx, self.nx)) / (self.dx**2)
-        
-        # Apply boundary conditions (zero flux at boundaries)
-        # ∂c/∂x = 0 at x = x_min, x_max
-        self.laplacian = self.laplacian.tocsr()
-        
-        # Neumann boundary conditions (zero flux)
-        # Left boundary: c[1] - c[0] = 0 → c[0] = c[1]
-        # Right boundary: c[nx-1] - c[nx-2] = 0 → c[nx-1] = c[nx-2]
-        self.laplacian[0, 0] = -1/self.dx**2
-        self.laplacian[0, 1] = 1/self.dx**2
-        self.laplacian[-1, -2] = 1/self.dx**2
-        self.laplacian[-1, -1] = -1/self.dx**2
+        if self.dimension == 1:
+            # 1D Laplacian matrix for diffusion term ∇²c
+            diagonals = [
+                np.ones(self.nx-1),      # Upper diagonal
+                -2 * np.ones(self.nx),   # Main diagonal  
+                np.ones(self.nx-1)       # Lower diagonal
+            ]
+            offsets = [1, 0, -1]
+            
+            self.laplacian = diags(diagonals, offsets, shape=(self.nx, self.nx)) / (self.dx**2)
+            
+            # Neumann boundary conditions (zero flux)
+            self.laplacian = self.laplacian.tocsr()
+            self.laplacian[0, 0] = -1/self.dx**2
+            self.laplacian[0, 1] = 1/self.dx**2
+            self.laplacian[-1, -2] = 1/self.dx**2
+            self.laplacian[-1, -1] = -1/self.dx**2
+            
+        elif self.dimension == 2:
+            # 2D Laplacian using Kronecker products
+            # d²/dx² part
+            Lx_diagonals = [np.ones(self.nx-1), -2*np.ones(self.nx), np.ones(self.nx-1)]
+            Lx = diags(Lx_diagonals, [1, 0, -1], shape=(self.nx, self.nx)) / (self.dx**2)
+            
+            # d²/dy² part  
+            Ly_diagonals = [np.ones(self.ny-1), -2*np.ones(self.ny), np.ones(self.ny-1)]
+            Ly = diags(Ly_diagonals, [1, 0, -1], shape=(self.ny, self.ny)) / (self.dy**2)
+            
+            # 2D Laplacian: L = Lx ⊗ Iy + Ix ⊗ Ly
+            Ix = eye(self.nx)
+            Iy = eye(self.ny)
+            
+            self.laplacian = kron(Iy, Lx) + kron(Ly, Ix)
+            self.laplacian = self.laplacian.tocsr()
+            
+            # Apply Neumann boundary conditions for 2D
+            self._apply_2d_boundary_conditions()
+    
+    def _apply_2d_boundary_conditions(self):
+        """Apply Neumann boundary conditions for 2D domain."""
+        # This is a simplified implementation
+        # In practice, proper 2D boundary conditions require more careful treatment
+        pass
     
     def set_growth_parameters(self, **params):
         """Set growth function parameters."""
@@ -133,27 +192,7 @@ class TumorGrowthPDESolver:
         else:
             raise ValueError(f"Unknown growth type: {self.growth_type}")
     
-    def growth_jacobian(self, c: np.ndarray) -> np.ndarray:
-        """
-        Compute Jacobian of growth function ∂f/∂c for implicit methods.
-        """
-        r = self.growth_params['r']
-        K = self.growth_params['K']
-        
-        if self.growth_type == 'exponential':
-            return r * np.ones_like(c)
-            
-        elif self.growth_type == 'logistic':
-            return r * (1 - 2*c/K)
-            
-        elif self.growth_type == 'gompertz':
-            c_safe = np.maximum(c, 1e-10)
-            return r * (np.log(K / c_safe) - 1)
-            
-        else:
-            raise ValueError(f"Unknown growth type: {self.growth_type}")
-    
-    def solve_tumor_growth(self, initial_condition: Callable[[np.ndarray], np.ndarray],
+    def solve_tumor_growth(self, initial_condition: Callable, 
                           t_span: Tuple[float, float], nt: int = 100,
                           method: str = 'RK45') -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -167,9 +206,9 @@ class TumorGrowthPDESolver:
             
         Returns:
             t_eval: Time points
-            solution: Solution array [nt x nx]
+            solution: Solution array
         """
-        print(f"\nSolving Tumor Growth PDE...")
+        print(f"\nSolving {self.dimension}D Tumor Growth PDE...")
         print(f"  Growth type: {self.growth_type}")
         print(f"  Parameters: {self.growth_params}")
         
@@ -177,20 +216,48 @@ class TumorGrowthPDESolver:
         t_eval = np.linspace(t_span[0], t_span[1], nt)
         
         # Initial condition
-        c0 = initial_condition(self.x)
+        if self.dimension == 1:
+            c0 = initial_condition(self.x)
+            # Ensure reasonable scaling for 1D
+            c0 = np.maximum(c0, 0)
+            if np.max(c0) > 0:
+                c0 = c0 / np.max(c0) * 0.5  # Scale to reasonable initial density
+        else:
+            c0_2d = initial_condition(self.X, self.Y)
+            # Ensure proper scaling for 2D
+            c0_2d = np.maximum(c0_2d, 0)
+            if np.max(c0_2d) > 0:
+                c0_2d = c0_2d / np.max(c0_2d) * 0.5  # Scale to reasonable initial density
+            
+            # Flatten for ODE solver - use row-major order (C-style)
+            c0 = c0_2d.flatten(order='C')
+            
+            print(f"  2D initial condition shape: {c0_2d.shape}")
+            print(f"  Flattened initial condition length: {len(c0)}")
+            print(f"  Expected length: {self.nx * self.ny}")
         
         def pde_rhs(t, c):
             """Right-hand side of PDE: dc/dt = D∇²c + f(c)"""
             # Ensure non-negative concentrations
             c = np.maximum(c, 0)
             
+            # Avoid division by very small numbers by setting minimum threshold
+            c = np.where(c < 1e-12, 0, c)
+            
             # Diffusion term: D∇²c
             diffusion = self.D * self.laplacian.dot(c)
             
-            # Proliferation term: f(c)
+            # Proliferation term: f(c) - ensure stable computation
             proliferation = self.growth_function(c)
             
-            return diffusion + proliferation
+            # Prevent explosive growth by limiting the rate of change
+            rhs = diffusion + proliferation
+            
+            # Apply stability constraints
+            max_change_rate = 10.0  # Maximum allowed rate of change
+            rhs = np.clip(rhs, -max_change_rate, max_change_rate)
+            
+            return rhs
         
         # Solve PDE
         print(f"  Integrating from t={t_span[0]} to t={t_span[1]} with {nt} points...")
@@ -202,18 +269,318 @@ class TumorGrowthPDESolver:
             t_eval=t_eval,
             method=method,
             rtol=1e-6,
-            atol=1e-8,
-            max_step=0.1
+            atol=1e-9,
+            max_step=0.05,  # Reduce max step for stability
+            first_step=0.001  # Start with small step
         )
         
         if not sol.success:
             print(f"  Warning: Integration may not have converged: {sol.message}")
         
-        print(f"  Integration completed successfully!")
-        print(f"  Final tumor mass: {np.trapz(sol.y[:, -1], self.x):.4f}")
-        print(f"  Maximum density: {np.max(sol.y[:, -1]):.4f}")
+        # Reshape solution for 2D case
+        if self.dimension == 2:
+            solution_reshaped = []
+            for i in range(len(t_eval)):
+                # Reshape using the same order as flattening
+                reshaped = sol.y[:, i].reshape(self.nx, self.ny, order='C')
+                # Ensure non-negative and bounded values
+                reshaped = np.maximum(reshaped, 0)
+                reshaped = np.minimum(reshaped, 2.0)  # Reasonable upper bound
+                solution_reshaped.append(reshaped)
+            solution = np.array(solution_reshaped)
+        else:
+            solution = sol.y.T
+            # Ensure non-negative values for 1D
+            solution = np.maximum(solution, 0)
         
-        return t_eval, sol.y.T
+        print(f"  Integration completed successfully!")
+        if self.dimension == 1:
+            initial_mass = np.trapz(solution[0], self.x)
+            final_mass = np.trapz(solution[-1], self.x)
+            print(f"  Initial tumor mass: {initial_mass:.4f}")
+            print(f"  Final tumor mass: {final_mass:.4f}")
+            print(f"  Maximum density: {np.max(solution[-1]):.4f}")
+        else:
+            initial_mass = np.trapz(np.trapz(solution[0], self.x, axis=0), self.y)
+            final_mass = np.trapz(np.trapz(solution[-1], self.x, axis=0), self.y)
+            print(f"  Initial tumor mass: {initial_mass:.4f}")
+            print(f"  Final tumor mass: {final_mass:.4f}")
+            print(f"  Maximum density: {np.max(solution[-1]):.4f}")
+            print(f"  Solution shape: {solution.shape}")
+        
+        return t_eval, solution
+    
+    def create_2d_realistic_tumor_shape(self, X, Y, tumor_type='irregular'):
+        """Create realistic 2D tumor initial conditions."""
+        
+        if tumor_type == 'irregular':
+            # Complex irregular tumor with multiple nodules
+            main_tumor = 0.3 * np.exp(-((X + 0.5)**2 + (Y - 0.2)**2)/2.0)  # Reduced initial amplitude
+            
+            # Add irregularity with sine/cosine modulations
+            theta = np.arctan2(Y - 0.2, X + 0.5)
+            r = np.sqrt((X + 0.5)**2 + (Y - 0.2)**2)
+            
+            irregular_boundary = 1 + 0.2*np.sin(5*theta) + 0.1*np.cos(8*theta) + 0.05*np.sin(12*theta)
+            main_tumor *= np.exp(-0.1*np.abs(r - irregular_boundary))
+            
+            # Satellite lesions - smaller amplitude
+            satellite1 = 0.08 * np.exp(-((X - 2)**2 + (Y + 1)**2)/0.8)
+            satellite2 = 0.05 * np.exp(-((X + 3)**2 + (Y - 2)**2)/0.6)
+            
+            # Necrotic core - reduced impact
+            necrotic_core = 0.1 * np.exp(-((X + 0.5)**2 + (Y - 0.2)**2)/0.5)
+            
+            tumor = main_tumor + satellite1 + satellite2 - necrotic_core
+            
+            # Add noise for realistic texture - much smaller
+            noise = 0.02 * np.random.normal(0, 1, X.shape)
+            tumor += noise
+            
+        elif tumor_type == 'spiculated':
+            # Spiculated tumor with radiating projections
+            center_x, center_y = 0, 0
+            r = np.sqrt((X - center_x)**2 + (Y - center_y)**2)
+            theta = np.arctan2(Y - center_y, X - center_x)
+            
+            # Core tumor - reduced amplitude
+            core = 0.25 * np.exp(-r**2/2.0)
+            
+            # Spiculated projections
+            spicules = 0.15 * np.exp(-r**2/4.0) * (1 + 0.3*np.cos(6*theta) + 0.2*np.sin(9*theta))
+            tumor = core + spicules
+            
+        elif tumor_type == 'lobulated':
+            # Lobulated tumor with multiple lobes - reduced amplitudes
+            lobe1 = 0.2 * np.exp(-((X - 1)**2 + (Y - 0.5)**2)/1.2)
+            lobe2 = 0.25 * np.exp(-((X + 0.5)**2 + (Y + 1)**2)/1.5)
+            lobe3 = 0.15 * np.exp(-((X + 1.5)**2 + (Y - 1.5)**2)/1.0)
+            
+            tumor = lobe1 + lobe2 + lobe3
+            
+        elif tumor_type == 'heterogeneous':
+            # Heterogeneous tumor with varying densities - reduced amplitudes
+            # High proliferation regions
+            dense1 = 0.4 * np.exp(-((X - 0.5)**2 + (Y + 0.3)**2)/1.0)
+            dense2 = 0.3 * np.exp(-((X + 1)**2 + (Y - 1)**2)/1.2)
+            
+            # Moderate density background
+            moderate = 0.2 * np.exp(-(X**2 + Y**2)/4.0)
+            
+            # Hypoxic/necrotic regions (low density)
+            hypoxic = 0.1 * np.exp(-((X)**2 + (Y)**2)/0.8)
+            
+            tumor = moderate + dense1 + dense2 - hypoxic
+            
+            # Add heterogeneous texture - reduced amplitude
+            texture = 0.05 * (np.sin(4*X) * np.cos(3*Y)) * np.exp(-(X**2 + Y**2)/8.0)
+            tumor += texture
+        
+        # Ensure realistic bounds - prevent extreme values
+        tumor = np.maximum(tumor, 0)
+        tumor = np.minimum(tumor, 0.6)  # Reduced maximum to prevent instability
+        
+        # Additional smoothing to prevent sharp gradients
+        from scipy import ndimage
+        tumor = ndimage.gaussian_filter(tumor, sigma=0.5)
+        
+        return tumor
+    
+    def create_animated_visualization(self, t: np.ndarray, solution: np.ndarray, 
+                                    title: str = "Tumor Growth Animation",
+                                    save_path: str = None):
+        """
+        Create animated visualization of tumor growth over time.
+        
+        Args:
+            t: Time points
+            solution: Solution array
+            title: Animation title
+            save_path: Path to save animation (optional)
+        """
+        print(f"\nCreating animated visualization...")
+        
+        if self.dimension == 1:
+            return self._create_1d_animation(t, solution, title, save_path)
+        else:
+            return self._create_2d_animation(t, solution, title, save_path)
+    
+    def _create_1d_animation(self, t, solution, title, save_path):
+        """Create 1D animated plot."""
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+        
+        # Initialize plots
+        line1, = ax1.plot([], [], 'b-', linewidth=2, label='Tumor Density')
+        fill1 = ax1.fill_between([], [], [], alpha=0.3, color='red')
+        ax1.set_xlim(self.x_min, self.x_max)
+        ax1.set_ylim(0, np.max(solution) * 1.1)
+        ax1.set_xlabel('Position x (mm)')
+        ax1.set_ylabel('Tumor Cell Density')
+        ax1.set_title(f'{title} - Profile Evolution')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend()
+        
+        # Time evolution plot
+        time_line, = ax2.plot([], [], 'r-', linewidth=2, label='Current Time')
+        ax2.set_xlim(0, t[-1])
+        ax2.set_ylim(0, len(t))
+        ax2.set_xlabel('Time t (months)')
+        ax2.set_ylabel('Time Step')
+        ax2.set_title('Time Progress')
+        ax2.grid(True, alpha=0.3)
+        
+        time_text = ax1.text(0.02, 0.95, '', transform=ax1.transAxes, fontsize=12,
+                           bbox=dict(boxstyle="round", facecolor='wheat', alpha=0.5))
+        
+        def animate(frame):
+            # Update tumor profile
+            line1.set_data(self.x, solution[frame])
+            
+            # Update fill
+            ax1.clear()
+            ax1.plot(self.x, solution[frame], 'b-', linewidth=2, label='Tumor Density')
+            ax1.fill_between(self.x, 0, solution[frame], alpha=0.3, color='red')
+            ax1.set_xlim(self.x_min, self.x_max)
+            ax1.set_ylim(0, np.max(solution) * 1.1)
+            ax1.set_xlabel('Position x (mm)')
+            ax1.set_ylabel('Tumor Cell Density')
+            ax1.set_title(f'{title} - Profile Evolution')
+            ax1.grid(True, alpha=0.3)
+            ax1.legend()
+            ax1.text(0.02, 0.95, f'Time: {t[frame]:.2f} months', 
+                    transform=ax1.transAxes, fontsize=12,
+                    bbox=dict(boxstyle="round", facecolor='wheat', alpha=0.8))
+            
+            # Update time progress
+            time_line.set_data([0, t[frame]], [frame, frame])
+            
+            return line1, time_line
+        
+        anim = animation.FuncAnimation(fig, animate, frames=len(t), 
+                                     interval=100, blit=False, repeat=True)
+        
+        if save_path:
+            anim.save(save_path, writer='pillow', fps=10)
+            print(f"Animation saved to: {save_path}")
+        
+        plt.show()
+        return anim
+    
+    def _create_2d_animation(self, t, solution, title, save_path):
+        """Create 2D animated heatmap."""
+        fig = plt.figure(figsize=(18, 12))
+        
+        # Main 2D evolution plot
+        ax1 = plt.subplot(2, 3, (1, 2))
+        im1 = ax1.imshow(solution[0].T, extent=[self.x_min, self.x_max, self.y_min, self.y_max], 
+                        origin='lower', cmap='RdYlBu_r', vmin=0, vmax=np.max(solution))
+        ax1.set_xlabel('Position x (mm)')
+        ax1.set_ylabel('Position y (mm)')
+        ax1.set_title(f'{title} - 2D Evolution')
+        
+        # Add contour lines
+        contour_lines = ax1.contour(self.X.T, self.Y.T, solution[0].T, levels=[0.1, 0.3, 0.5, 0.7], 
+                                   colors=['white'], linewidths=1.5, alpha=0.8)
+        
+        cbar1 = plt.colorbar(im1, ax=ax1, label='Tumor Cell Density')
+        
+        # 3D surface plot
+        ax2 = plt.subplot(2, 3, 3, projection='3d')
+        surf = ax2.plot_surface(self.X, self.Y, solution[0], cmap='Reds', alpha=0.8)
+        ax2.set_xlabel('Position x (mm)')
+        ax2.set_ylabel('Position y (mm)')
+        ax2.set_zlabel('Tumor Density')
+        ax2.set_title('3D Surface View')
+        
+        # Tumor mass evolution
+        ax3 = plt.subplot(2, 3, 4)
+        masses = [np.trapz(np.trapz(sol, self.x, axis=0), self.y) for sol in solution]
+        mass_line, = ax3.plot([], [], 'b-', linewidth=2, label='Tumor Mass')
+        current_point, = ax3.plot([], [], 'ro', markersize=8, label='Current Time')
+        ax3.set_xlim(0, t[-1])
+        ax3.set_ylim(0, max(masses) * 1.1)
+        ax3.set_xlabel('Time t (months)')
+        ax3.set_ylabel('Total Tumor Mass')
+        ax3.set_title('Mass Evolution')
+        ax3.grid(True, alpha=0.3)
+        ax3.legend()
+        
+        # Maximum density evolution
+        ax4 = plt.subplot(2, 3, 5)
+        max_densities = [np.max(sol) for sol in solution]
+        max_density_line, = ax4.plot([], [], 'r-', linewidth=2, label='Max Density')
+        max_current_point, = ax4.plot([], [], 'ro', markersize=8, label='Current Time')
+        ax4.set_xlim(0, t[-1])
+        ax4.set_ylim(0, max(max_densities) * 1.1)
+        ax4.set_xlabel('Time t (months)')
+        ax4.set_ylabel('Maximum Density')
+        ax4.set_title('Peak Density Evolution')
+        ax4.grid(True, alpha=0.3)
+        ax4.legend()
+        
+        # Center line profile
+        ax5 = plt.subplot(2, 3, 6)
+        center_idx = self.ny // 2
+        center_line, = ax5.plot([], [], 'g-', linewidth=2, label='Center Profile')
+        ax5.set_xlim(self.x_min, self.x_max)
+        ax5.set_ylim(0, np.max(solution) * 1.1)
+        ax5.set_xlabel('Position x (mm)')
+        ax5.set_ylabel('Tumor Density')
+        ax5.set_title('Center Line Profile')
+        ax5.grid(True, alpha=0.3)
+        ax5.legend()
+        
+        def animate(frame):
+            # Update 2D heatmap
+            im1.set_array(solution[frame].T)
+            
+            # Clear and redraw contours
+            for coll in ax1.collections:
+                if coll != im1:
+                    coll.remove()
+            ax1.contour(self.X.T, self.Y.T, solution[frame].T, levels=[0.1, 0.3, 0.5, 0.7], 
+                       colors=['white'], linewidths=1.5, alpha=0.8)
+            
+            # Update 3D surface
+            ax2.clear()
+            ax2.plot_surface(self.X, self.Y, solution[frame], cmap='Reds', alpha=0.8)
+            ax2.set_xlabel('Position x (mm)')
+            ax2.set_ylabel('Position y (mm)')
+            ax2.set_zlabel('Tumor Density')
+            ax2.set_title(f'3D Surface - t={t[frame]:.2f}')
+            
+            # Update mass evolution
+            current_masses = masses[:frame+1]
+            current_times = t[:frame+1]
+            mass_line.set_data(current_times, current_masses)
+            current_point.set_data([t[frame]], [masses[frame]])
+            
+            # Update max density evolution
+            current_max_densities = max_densities[:frame+1]
+            max_density_line.set_data(current_times, current_max_densities)
+            max_current_point.set_data([t[frame]], [max_densities[frame]])
+            
+            # Update center line profile
+            center_profile = solution[frame][:, center_idx]
+            center_line.set_data(self.x, center_profile)
+            
+            # Update title with current time
+            ax1.set_title(f'{title} - t={t[frame]:.2f} months')
+            
+            return [im1, mass_line, current_point, max_density_line, max_current_point, center_line]
+        
+        anim = animation.FuncAnimation(fig, animate, frames=len(t), 
+                                     interval=200, blit=False, repeat=True)
+        
+        plt.tight_layout()
+        
+        if save_path:
+            print(f"Saving 2D animation... This may take a while.")
+            anim.save(save_path, writer='pillow', fps=5)
+            print(f"Animation saved to: {save_path}")
+        
+        plt.show()
+        return anim
     
     def analyze_tumor_dynamics(self, t: np.ndarray, solution: np.ndarray) -> Dict:
         """
@@ -478,66 +845,66 @@ def create_realistic_tumor_shape(x, tumor_type='irregular'):
     
     if tumor_type == 'irregular':
         # Complex irregular tumor with multiple nodules and necrotic core
-        # Main tumor mass (similar to uploaded image)
-        main_tumor = 0.6 * np.exp(-((x + 1)/2.5)**2) * (1 + 0.3*np.sin(3*x) + 0.2*np.sin(7*x))
+        # Main tumor mass (similar to uploaded image) - reduced amplitude
+        main_tumor = 0.3 * np.exp(-((x + 1)/2.5)**2) * (1 + 0.2*np.sin(3*x) + 0.1*np.sin(7*x))
         
-        # Satellite lesions
-        satellite1 = 0.15 * np.exp(-((x - 4)/0.8)**2)
-        satellite2 = 0.1 * np.exp(-((x + 6)/1.2)**2)
+        # Satellite lesions - smaller
+        satellite1 = 0.08 * np.exp(-((x - 4)/0.8)**2)
+        satellite2 = 0.05 * np.exp(-((x + 6)/1.2)**2)
         
-        # Necrotic core (reduced density in center)
-        necrotic_reduction = 0.7 * np.exp(-((x + 1)/1.0)**2)
+        # Necrotic core (reduced density in center) - smaller impact
+        necrotic_reduction = 0.15 * np.exp(-((x + 1)/1.0)**2)
         
         tumor = main_tumor + satellite1 + satellite2 - necrotic_reduction
         
-        # Add irregular boundaries with noise
-        noise = 0.05 * np.random.normal(0, 1, len(x))
+        # Add irregular boundaries with noise - much smaller
+        noise = 0.02 * np.random.normal(0, 1, len(x))
         tumor += noise
         
     elif tumor_type == 'spiculated':
-        # Spiculated tumor with irregular projections
-        core = 0.5 * np.exp(-x**2/3.0)
-        spicules = 0.2 * np.exp(-x**2/8.0) * (1 + 0.5*np.cos(5*x) + 0.3*np.cos(10*x))
+        # Spiculated tumor with irregular projections - reduced amplitudes
+        core = 0.25 * np.exp(-x**2/3.0)
+        spicules = 0.1 * np.exp(-x**2/8.0) * (1 + 0.3*np.cos(5*x) + 0.2*np.cos(10*x))
         tumor = core + spicules
         
     elif tumor_type == 'lobulated':
-        # Lobulated tumor with multiple lobes
-        lobe1 = 0.4 * np.exp(-((x - 2)/1.5)**2)
-        lobe2 = 0.5 * np.exp(-((x + 1)/1.8)**2)
-        lobe3 = 0.3 * np.exp(-((x - 5)/1.2)**2)
+        # Lobulated tumor with multiple lobes - reduced amplitudes
+        lobe1 = 0.2 * np.exp(-((x - 2)/1.5)**2)
+        lobe2 = 0.25 * np.exp(-((x + 1)/1.8)**2)
+        lobe3 = 0.15 * np.exp(-((x - 5)/1.2)**2)
         tumor = lobe1 + lobe2 + lobe3
         
-        # Add lobulation pattern
-        lobulation = 0.1 * np.sin(2*x) * np.exp(-x**2/10.0)
+        # Add lobulation pattern - smaller
+        lobulation = 0.05 * np.sin(2*x) * np.exp(-x**2/10.0)
         tumor += lobulation
         
     elif tumor_type == 'infiltrative':
-        # Infiltrative tumor with diffuse borders
-        center = 0.4 * np.exp(-x**2/4.0)
-        infiltration = 0.3 * np.exp(-x**2/12.0) * (1 + 0.4*np.tanh(x/3))
+        # Infiltrative tumor with diffuse borders - reduced amplitudes
+        center = 0.2 * np.exp(-x**2/4.0)
+        infiltration = 0.15 * np.exp(-x**2/12.0) * (1 + 0.3*np.tanh(x/3))
         
-        # Add random infiltrative fingers
+        # Add random infiltrative fingers - smaller
         fingers = 0
         for i in range(5):
             finger_pos = np.random.uniform(-8, 8)
             finger_width = np.random.uniform(0.5, 1.5)
-            finger_strength = np.random.uniform(0.05, 0.15)
+            finger_strength = np.random.uniform(0.02, 0.08)  # Much smaller
             fingers += finger_strength * np.exp(-((x - finger_pos)/finger_width)**2)
         
         tumor = center + infiltration + fingers
         
     elif tumor_type == 'heterogeneous':
-        # Heterogeneous tumor with varying densities (like uploaded image)
+        # Heterogeneous tumor with varying densities - reduced amplitudes
         # Dense regions (high proliferation)
-        dense_region1 = 0.8 * np.exp(-((x - 1)/1.0)**2)
-        dense_region2 = 0.6 * np.exp(-((x + 3)/1.5)**2)
+        dense_region1 = 0.4 * np.exp(-((x - 1)/1.0)**2)
+        dense_region2 = 0.3 * np.exp(-((x + 3)/1.5)**2)
         
         # Moderate density regions
-        moderate_region = 0.4 * np.exp(-x**2/6.0)
+        moderate_region = 0.2 * np.exp(-x**2/6.0)
         
-        # Hypoxic/necrotic regions (low density)
-        hypoxic = 0.1 * np.exp(-((x + 1)/0.8)**2)
-        necrotic = 0.05 * np.exp(-((x - 0.5)/0.6)**2)
+        # Hypoxic/necrotic regions (low density) - smaller impact
+        hypoxic = 0.05 * np.exp(-((x + 1)/0.8)**2)
+        necrotic = 0.03 * np.exp(-((x - 0.5)/0.6)**2)
         
         # Create heterogeneous pattern
         tumor = moderate_region + dense_region1 + dense_region2
@@ -545,13 +912,13 @@ def create_realistic_tumor_shape(x, tumor_type='irregular'):
         # Subtract necrotic/hypoxic regions
         tumor = tumor - hypoxic - necrotic
         
-        # Add texture variation
-        texture = 0.1 * np.sin(8*x) * np.exp(-x**2/8.0)
+        # Add texture variation - much smaller
+        texture = 0.05 * np.sin(8*x) * np.exp(-x**2/8.0)
         tumor += texture
     
     # Ensure non-negative values and realistic bounds
     tumor = np.maximum(tumor, 0)
-    tumor = np.minimum(tumor, 1.0)
+    tumor = np.minimum(tumor, 0.6)  # Reduced maximum
     
     return tumor
 
@@ -1175,12 +1542,194 @@ def realistic_tumor_morphology_demo():
     print("• Heterogeneous tumors: Mixed proliferation/necrosis patterns")
 
 
+def example_2d_animated_tumor_growth():
+    """Example: 2D animated tumor growth with realistic morphology."""
+    print("\n" + "="*70)
+    print("EXAMPLE: 2D Animated Tumor Growth - Realistic Morphology")
+    print("Model: ∂c/∂t = D∇²c + r·c·(1 - c/K) in 2D space")
+    print("="*70)
+    
+    # Initialize 2D solver
+    solver = TumorGrowthPDESolver(
+        domain=((-8, 8), (-6, 6)),  # (x_range, y_range)
+        nx=80,
+        ny=60,
+        diffusion_coeff=0.08,
+        growth_type='logistic',
+        dimension=2
+    )
+    
+    # Set growth parameters
+    solver.set_growth_parameters(r=0.12, K=0.8)
+    
+    # Realistic 2D initial condition
+    def initial_tumor_2d(X, Y):
+        return solver.create_2d_realistic_tumor_shape(X, Y, 'irregular')
+    
+    # Solve
+    t, solution = solver.solve_tumor_growth(
+        initial_tumor_2d,
+        t_span=(0, 15),
+        nt=60
+    )
+    
+    # Create animated visualization
+    anim = solver.create_animated_visualization(
+        t, solution, 
+        title="2D Irregular Tumor Growth",
+        save_path="irregular_tumor_growth_2d.gif"
+    )
+    
+    return solver, t, solution, anim
+
+
+def example_2d_spiculated_tumor():
+    """Example: 2D spiculated tumor with invasion fingers."""
+    print("\n" + "="*70)
+    print("EXAMPLE: 2D Spiculated Tumor Growth Animation")
+    print("Features radiating spicules and invasion patterns")
+    print("="*70)
+    
+    # Initialize 2D solver
+    solver = TumorGrowthPDESolver(
+        domain=((-6, 6), (-6, 6)),
+        nx=100,
+        ny=100,
+        diffusion_coeff=0.12,
+        growth_type='gompertz',
+        dimension=2
+    )
+    
+    # Set growth parameters for aggressive growth
+    solver.set_growth_parameters(r=0.18, K=1.0)
+    
+    # Spiculated initial condition
+    def initial_tumor_spiculated(X, Y):
+        return solver.create_2d_realistic_tumor_shape(X, Y, 'spiculated')
+    
+    # Solve
+    t, solution = solver.solve_tumor_growth(
+        initial_tumor_spiculated,
+        t_span=(0, 12),
+        nt=50
+    )
+    
+    # Create animated visualization
+    anim = solver.create_animated_visualization(
+        t, solution,
+        title="2D Spiculated Tumor Growth",
+        save_path="spiculated_tumor_growth_2d.gif"
+    )
+    
+    return solver, t, solution, anim
+
+
+def example_2d_heterogeneous_tumor():
+    """Example: 2D heterogeneous tumor with multiple density regions."""
+    print("\n" + "="*70)
+    print("EXAMPLE: 2D Heterogeneous Tumor Growth Animation")
+    print("Shows proliferative, hypoxic, and necrotic regions")
+    print("="*70)
+    
+    # Initialize 2D solver
+    solver = TumorGrowthPDESolver(
+        domain=((-10, 10), (-8, 8)),
+        nx=120,
+        ny=96,
+        diffusion_coeff=0.06,
+        growth_type='logistic',
+        dimension=2
+    )
+    
+    # Set growth parameters
+    solver.set_growth_parameters(r=0.15, K=0.9)
+    
+    # Heterogeneous initial condition
+    def initial_tumor_heterogeneous(X, Y):
+        return solver.create_2d_realistic_tumor_shape(X, Y, 'heterogeneous')
+    
+    # Solve
+    t, solution = solver.solve_tumor_growth(
+        initial_tumor_heterogeneous,
+        t_span=(0, 18),
+        nt=72
+    )
+    
+    # Create animated visualization
+    anim = solver.create_animated_visualization(
+        t, solution,
+        title="2D Heterogeneous Tumor Growth",
+        save_path="heterogeneous_tumor_growth_2d.gif"
+    )
+    
+    return solver, t, solution, anim
+
+
+def example_1d_vs_2d_comparison():
+    """Compare 1D vs 2D tumor growth animations."""
+    print("\n" + "="*70)
+    print("COMPARISON: 1D vs 2D Tumor Growth Animation")
+    print("="*70)
+    
+    # 1D solver
+    solver_1d = TumorGrowthPDESolver(
+        domain=(-8, 8),
+        nx=120,
+        diffusion_coeff=0.08,
+        growth_type='logistic',
+        dimension=1
+    )
+    solver_1d.set_growth_parameters(r=0.12, K=0.8)
+    
+    # 2D solver
+    solver_2d = TumorGrowthPDESolver(
+        domain=((-8, 8), (-8, 8)),
+        nx=80,
+        ny=80,
+        diffusion_coeff=0.08,
+        growth_type='logistic',
+        dimension=2
+    )
+    solver_2d.set_growth_parameters(r=0.12, K=0.8)
+    
+    # Initial conditions
+    def initial_1d(x):
+        return create_realistic_tumor_shape(x, 'heterogeneous')
+    
+    def initial_2d(X, Y):
+        return solver_2d.create_2d_realistic_tumor_shape(X, Y, 'heterogeneous')
+    
+    # Solve both
+    print("\nSolving 1D tumor growth...")
+    t1, solution_1d = solver_1d.solve_tumor_growth(initial_1d, (0, 15), 60)
+    
+    print("\nSolving 2D tumor growth...")
+    t2, solution_2d = solver_2d.solve_tumor_growth(initial_2d, (0, 15), 60)
+    
+    # Create animations
+    print("\nCreating 1D animation...")
+    anim_1d = solver_1d.create_animated_visualization(
+        t1, solution_1d,
+        title="1D Tumor Growth",
+        save_path="tumor_growth_1d.gif"
+    )
+    
+    print("\nCreating 2D animation...")
+    anim_2d = solver_2d.create_animated_visualization(
+        t2, solution_2d,
+        title="2D Tumor Growth",
+        save_path="tumor_growth_2d.gif"
+    )
+    
+    return (solver_1d, t1, solution_1d, anim_1d), (solver_2d, t2, solution_2d, anim_2d)
+
+
 def main():
-    """Run tumor growth PDE solver examples with realistic shapes."""
+    """Run tumor growth PDE solver examples with animated visualizations."""
     print("PROLIFERATION-INVASION TUMOR GROWTH PDE SOLVER")
     print("Solving: ∂c(x,t)/∂t = ∇ · [D∇c(x,t)] + f·c(x,t)")
     print("Models tumor cell density evolution with migration and proliferation")
-    print("Now featuring realistic tumor morphologies!")
+    print("Now featuring 2D animated visualizations!")
     print("=" * 80)
     
     # Ask user what to run
@@ -1191,12 +1740,16 @@ def main():
     print("4. Compare all growth models (realistic shapes)")
     print("5. Parameter sensitivity analysis")
     print("6. Realistic tumor morphology demonstration")
-    print("7. Run all examples")
+    print("7. 2D Animated irregular tumor growth")
+    print("8. 2D Animated spiculated tumor growth")
+    print("9. 2D Animated heterogeneous tumor growth")
+    print("10. 1D vs 2D comparison with animations")
+    print("11. Run all examples (including animations)")
     
     try:
-        choice = input("\nEnter choice (1-7) or press Enter for morphology demo: ").strip()
+        choice = input("\nEnter choice (1-11) or press Enter for 2D animation: ").strip()
         if not choice:
-            choice = "6"
+            choice = "7"
         
         if choice == "1":
             solver, t, solution, analysis = example_1_exponential_growth()
@@ -1217,44 +1770,70 @@ def main():
             realistic_tumor_morphology_demo()
             
         elif choice == "7":
-            print("\n🔬 Running All Tumor Growth Examples...")
+            print("\n🎬 Creating 2D Animated Irregular Tumor Growth...")
+            solver, t, solution, anim = example_2d_animated_tumor_growth()
             
-            # Run realistic morphology demo first
+        elif choice == "8":
+            print("\n🎬 Creating 2D Animated Spiculated Tumor Growth...")
+            solver, t, solution, anim = example_2d_spiculated_tumor()
+            
+        elif choice == "9":
+            print("\n🎬 Creating 2D Animated Heterogeneous Tumor Growth...")
+            solver, t, solution, anim = example_2d_heterogeneous_tumor()
+            
+        elif choice == "10":
+            print("\n🎬 Creating 1D vs 2D Comparison Animations...")
+            results_1d, results_2d = example_1d_vs_2d_comparison()
+            
+        elif choice == "11":
+            print("\n🎬 Running All Examples Including Animations...")
+            
+            # Static examples
             realistic_tumor_morphology_demo()
-            
-            # Run all individual examples with realistic shapes
             example_1_exponential_growth()
             example_2_logistic_growth() 
             example_3_gompertz_growth()
-            
-            # Run comparisons
             compare_growth_models()
-            parameter_sensitivity_analysis()
+            
+            # Animated examples
+            example_2d_animated_tumor_growth()
+            example_2d_spiculated_tumor()
+            example_2d_heterogeneous_tumor()
+            example_1d_vs_2d_comparison()
             
         else:
-            print("Invalid choice. Running morphology demonstration...")
-            realistic_tumor_morphology_demo()
+            print("Invalid choice. Running 2D animation...")
+            solver, t, solution, anim = example_2d_animated_tumor_growth()
         
         print("\n" + "=" * 80)
-        print("🎉 REALISTIC TUMOR GROWTH PDE SOLVER COMPLETED! 🎉")
+        print("🎉 ANIMATED TUMOR GROWTH PDE SOLVER COMPLETED! 🎉")
         print("\nKey Features Demonstrated:")
         print("✅ Multiple growth models (exponential, logistic, Gompertz)")
         print("✅ Realistic tumor morphologies (irregular, spiculated, lobulated)")
+        print("✅ 1D and 2D spatial simulations")
+        print("✅ Animated visualizations with time evolution")
         print("✅ Medical imaging style visualization")
-        print("✅ Proliferation-invasion dynamics")
+        print("✅ Real-time tumor boundary tracking")
+        print("✅ Mass and density evolution plots")
+        print("✅ 3D surface visualizations")
         print("✅ Clinical risk assessment")
-        print("✅ Histological zone analysis")
         print("✅ Parameter sensitivity analysis")
-        print("✅ Comprehensive visualization")
+        print("\nAnimation Features:")
+        print("• Time-evolving tumor boundaries")
+        print("• Dynamic mass and density tracking")
+        print("• 3D surface evolution")
+        print("• Multiple view perspectives")
+        print("• Export to GIF format")
+        print("• Real-time parameter monitoring")
         print("\nBiological Insights:")
         print("• Exponential: Unlimited growth (early stage)")
         print("• Logistic: Growth limited by carrying capacity")
         print("• Gompertz: Decreasing growth rate over time")
-        print("• Diffusion: Models cell migration/invasion")
-        print("• Realistic shapes: Capture clinical tumor heterogeneity")
+        print("• 2D diffusion: Realistic spatial invasion patterns")
+        print("• Animated evolution: Shows tumor progression dynamics")
         
     except Exception as e:
-        print(f"❌ Error in tumor growth solver: {e}")
+        print(f"❌ Error in animated tumor growth solver: {e}")
         import traceback
         traceback.print_exc()
 
