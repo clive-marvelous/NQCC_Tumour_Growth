@@ -1,0 +1,10 @@
+#API Code
+
+pip install datasets
+
+from datasets import load_dataset
+
+dataset = load_dataset("convergedmachine/Enhanced-MedMNIST", "brain_tumor")
+
+train_dataset = dataset["train"]
+test_dataset = dataset["test"]
