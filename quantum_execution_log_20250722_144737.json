@@ -1,0 +1,29 @@
+{
+  "timestamp": "2025-07-22T14:47:37.661147",
+  "platform": {
+    "device_key": "local",
+    "device_name": "Local Simulator",
+    "device_cost": "FREE",
+    "backend": "pennylane"
+  },
+  "configuration": {
+    "n_qubits": 8,
+    "n_fourier_layers": 10,
+    "total_params": 248,
+    "privacy_epsilon": 5.0,
+    "tumor_type": "irregular"
+  },
+  "training": {
+    "epochs": 258,
+    "final_mse": 0.00015387838652759967,
+    "initial_mse": 0.005478587369557966,
+    "improvement": 35.60335855598099,
+    "accuracy": 99.98461216134724
+  },
+  "privacy_analysis": {
+    "noise_magnitude": 0.00035275253602586797,
+    "max_change": 0.01838563351236791,
+    "entropy_change": -0.047626428177656166,
+    "data_utility_retained": 99.96472474639742
+  }
+}

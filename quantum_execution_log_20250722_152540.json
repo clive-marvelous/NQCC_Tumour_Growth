@@ -1,0 +1,31 @@
+{
+  "timestamp": "2025-07-22T15:25:40.466376",
+  "platform": {
+    "device_key": "sv1",
+    "device_name": "AWS SV1 Simulator",
+    "device_cost": "~$0.075/min",
+    "backend": "pennylane"
+  },
+  "configuration": {
+    "n_qubits": 8,
+    "n_fourier_layers": 12,
+    "total_params": 296,
+    "privacy_epsilon": 0.1,
+    "tumor_type": "irregular"
+  },
+  "training": {
+    "epochs": 282,
+    "final_mse": 5.950034474171965e-05,
+    "initial_mse": 0.006514291631942234,
+    "improvement": 109.48325863017446,
+    "accuracy": 99.99404996552583
+  },
+  "privacy_analysis": {
+    "use_privacy": true,
+    "epsilon": 0.1,
+    "noise_magnitude": 0.006542618430525454,
+    "max_change": 0.139900895162831,
+    "entropy_change": 1.5262926505803431,
+    "data_utility_retained": 99.34573815694745
+  }
+}
